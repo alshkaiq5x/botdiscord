@@ -1,4 +1,0 @@
-discord.py[voice]
-google-genai
-edge-tts
-PyNaCl
