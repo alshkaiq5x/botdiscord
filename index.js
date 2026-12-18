@@ -64,14 +64,8 @@ function addToHistory(userText, botActionSummary) {
 }
 
 async function sendLog(channel, text) {
+  // تطبع في Railway Logs فقط لإبقاء شات الدسكورد نظيفاً
   console.log(text);
-  if (channel && channel.send) {
-    try {
-      await channel.send(`\`\`\`text\n${text}\n\`\`\``);
-    } catch (err) {
-      console.error("فشل إرسال اللوك للروم:", err.message);
-    }
-  }
 }
 
 async function speakInVoice(connection, text, logChannel) {
@@ -93,7 +87,7 @@ async function speakInVoice(connection, text, logChannel) {
     });
 
     const stats = fs.statSync(tmpFile);
-    await sendLog(logChannel, `🔊 [TTS] الحجم: ${stats.size} بايت | النص: ${text}`);
+    console.log(`🔊 [TTS] الحجم: ${stats.size} بايت | النص: ${text}`);
     if (stats.size === 0) return;
 
     if (!currentPlayer) {
