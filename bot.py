@@ -40,8 +40,8 @@ async def send_log(channel, message: str):
 
 
 async def speak_in_voice(vc: discord.VoiceClient, text: str, log_channel=None):
-    """يحول النص إلى صوت عربي ويشغله داخل الروم الصوتي"""
-    if not vc or not vc.is_connected() or not text:
+    """يحول النص إلى صوت عربي، يرسله كملف صوتي + نص في الشات، ويشغله داخل الروم الصوتي"""
+    if not text:
         return
 
     tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
@@ -53,30 +53,36 @@ async def speak_in_voice(vc: discord.VoiceClient, text: str, log_channel=None):
         await communicate.save(tmp_path)
 
         file_size = os.path.getsize(tmp_path)
-        await send_log(log_channel, f"🔊 [TTS] الحجم: {file_size} بايت | الصوت: {TTS_VOICE} | النص: {text}")
+        print(f"🔊 [TTS] الحجم: {file_size} بايت | النص: {text}")
         if file_size == 0:
             await send_log(log_channel, "⚠️ [TTS] الملف الصوتي فارغ!")
             return
 
-        while vc.is_playing():
-            await asyncio.sleep(0.2)
+        # إرسال النص + الملف الصوتي مباشرة داخل الشات (لضمان سماعه حتى مع تشفير DAVE)
+        if log_channel:
+            await log_channel.send(
+                content=f"🔊 **الرد:** {text}",
+                file=discord.File(tmp_path, filename="reply.mp3")
+            )
 
-        done_event = asyncio.Event()
+        # تشغيل الصوت داخل الروم الصوتي إن كان البوت متصلاً
+        if vc and vc.is_connected():
+            while vc.is_playing():
+                await asyncio.sleep(0.2)
 
-        def after_playing(error):
-            if error:
-                asyncio.run_coroutine_threadsafe(
-                    send_log(log_channel, f"❌ [FFmpeg] خطأ في تشغيل الصوت: {error}"),
-                    bot.loop
-                )
-            bot.loop.call_soon_threadsafe(done_event.set)
+            done_event = asyncio.Event()
 
-        audio_source = await discord.FFmpegOpusAudio.from_probe(
-            tmp_path,
-            method="fallback"
-        )
-        vc.play(audio_source, after=after_playing)
-        await done_event.wait()
+            def after_playing(error):
+                if error:
+                    print(f"❌ [FFmpeg] خطأ: {error}")
+                bot.loop.call_soon_threadsafe(done_event.set)
+
+            audio_source = await discord.FFmpegOpusAudio.from_probe(
+                tmp_path,
+                method="fallback"
+            )
+            vc.play(audio_source, after=after_playing)
+            await done_event.wait()
 
     except Exception as e:
         await send_log(log_channel, f"❌ [TTS Error] {e}")
@@ -258,10 +264,7 @@ async def handle_ai_response(message: discord.Message, response_text: str):
         reply_text = await execute_action(message.guild, message.channel, action, params)
         if reply_text:
             vc = message.guild.voice_client
-            if vc and vc.is_connected():
-                await speak_in_voice(vc, reply_text, message.channel)
-            else:
-                await send_log(message.channel, f"✅ {reply_text}")
+            await speak_in_voice(vc, reply_text, message.channel)
     elif transcript.strip():
         await send_log(message.channel, f"💬 [كلام عادي]: {transcript}")
 
@@ -320,6 +323,11 @@ async def join(ctx):
         return await ctx.send("⚠️ لازم تكون داخل روم صوتي أولاً!")
 
     channel = ctx.author.voice.channel
+
+    # تجنب خطأ TimeoutError عند تكرار الأمر والبوت موجود بالفعل
+    if ctx.voice_client and ctx.voice_client.channel == channel:
+        return await send_log(ctx.channel, "✅ البوت موجود بالفعل داخل هذا الروم!")
+
     if ctx.voice_client:
         await ctx.voice_client.disconnect()
 
