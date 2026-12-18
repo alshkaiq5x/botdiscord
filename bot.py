@@ -208,7 +208,7 @@ class VoiceCommandSink(voice_recv.AudioSink):
         try:
             response = await asyncio.to_thread(
                 client_ai.models.generate_content,
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=[
                     types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
                     prompt
