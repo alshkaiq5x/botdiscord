@@ -24,7 +24,6 @@ def _safe_decode_packet(self, packet):
     try:
         return _original_decode_packet(self, packet)
     except Exception:
-        # تجاهل الحزم التالفة أو المشفّرة لتجنب توقف البوت عن الاستماع
         return packet, b""
 
 _vr_opus.PacketDecoder._decode_packet = _safe_decode_packet
@@ -51,7 +50,18 @@ intents.voice_states = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 
-async def speak_in_voice(vc: voice_recv.VoiceRecvClient, text: str):
+async def send_log(channel, message: str):
+    """يرسل اللوك للروم الكتابي ولـ Console في Railway بنفس الوقت"""
+    print(message)
+    if channel:
+        try:
+            await channel.send(f"```text\n{message}\n```")
+        except Exception as e:
+            print(f"فشل إرسال اللوك للروم: {e}")
+
+
+async def speak_in_voice(vc: voice_recv.VoiceRecvClient, text: str, log_channel=None):
+    """يحول النص إلى صوت عربي ويشغله داخل الروم الصوتي مع إرسال لوك للروم"""
     if not vc or not vc.is_connected() or not text:
         return
 
@@ -63,6 +73,12 @@ async def speak_in_voice(vc: voice_recv.VoiceRecvClient, text: str):
         communicate = edge_tts.Communicate(text, TTS_VOICE)
         await communicate.save(tmp_path)
 
+        file_size = os.path.getsize(tmp_path)
+        await send_log(log_channel, f"🔊 [TTS] الحجم: {file_size} بايت | الصوت: {TTS_VOICE} | النص: {text}")
+        if file_size == 0:
+            await send_log(log_channel, "⚠️ [TTS] الملف الصوتي فارغ! جرب تغيير TTS_VOICE في Variables.")
+            return
+
         while vc.is_playing():
             await asyncio.sleep(0.2)
 
@@ -70,14 +86,23 @@ async def speak_in_voice(vc: voice_recv.VoiceRecvClient, text: str):
 
         def after_playing(error):
             if error:
-                print(f"خطأ في تشغيل الصوت: {error}")
+                asyncio.run_coroutine_threadsafe(
+                    send_log(log_channel, f"❌ [FFmpeg] خطأ في تشغيل الصوت: {error}"),
+                    bot.loop
+                )
             bot.loop.call_soon_threadsafe(done_event.set)
 
-        audio_source = discord.FFmpegPCMAudio(tmp_path)
+        audio_source = discord.FFmpegPCMAudio(
+            tmp_path,
+            before_options="-nostdin",
+            options="-vn -ar 48000 -ac 2 -f s16le"
+        )
+        audio_source = discord.PCMVolumeTransformer(audio_source, volume=1.5)
+
         vc.play(audio_source, after=after_playing)
         await done_event.wait()
     except Exception as e:
-        print(f"خطأ في TTS: {e}")
+        await send_log(log_channel, f"❌ [TTS Error] {e}")
     finally:
         if os.path.exists(tmp_path):
             try:
@@ -87,11 +112,11 @@ async def speak_in_voice(vc: voice_recv.VoiceRecvClient, text: str):
 
 
 class VoiceCommandSink(voice_recv.AudioSink):
-    def __init__(self, loop, guild: discord.Guild, text_channel: discord.TextChannel, vc: voice_recv.VoiceRecvClient):
+    def __init__(self, loop, guild: discord.Guild, log_channel, vc: voice_recv.VoiceRecvClient):
         super().__init__()
         self.loop = loop
         self.guild = guild
-        self.text_channel = text_channel
+        self.log_channel = log_channel
         self.vc = vc
         self.audio_buffer = bytearray()
         self.last_packet_time = time.time()
@@ -121,11 +146,13 @@ class VoiceCommandSink(voice_recv.AudioSink):
                 break
             if self.is_recording and not self.processing:
                 if time.time() - self.last_packet_time > 1.4:
-                    if len(self.audio_buffer) > 48000 * 2 * 2 * 0.7:
+                    buf_len = len(self.audio_buffer)
+                    if buf_len > 48000 * 2 * 2 * 0.7:
                         self.processing = True
                         raw_pcm = bytes(self.audio_buffer)
                         self.audio_buffer.clear()
                         self.is_recording = False
+                        await send_log(self.log_channel, f"🎙️ [استماع] تم التقاط صوت ({buf_len} بايت)، جاري التحليل...")
                         await self.process_audio(raw_pcm)
                         self.processing = False
                     else:
@@ -197,16 +224,17 @@ class VoiceCommandSink(voice_recv.AudioSink):
             params = data.get("params", {})
 
             if action != "none":
-                await self.text_channel.send(f"🎙️ **سمعت:** `{transcript}`\n⚙️ **الأمر:** `{action}`")
+                await send_log(self.log_channel, f"🤖 [AI] سمعت: {transcript}\n⚙️ [الأمر]: {action} | {params}")
                 reply_text = await self.execute_action(action, params)
                 if reply_text:
-                    await self.text_channel.send(f"🔊 {reply_text}")
-                    await speak_in_voice(self.vc, reply_text)
+                    await speak_in_voice(self.vc, reply_text, self.log_channel)
             elif transcript.strip():
-                print(f"[تجاهل كلام عادي]: {transcript}")
+                await send_log(self.log_channel, f"💬 [كلام عادي]: {transcript}")
+            else:
+                await send_log(self.log_channel, "ℹ️ [AI] لم يتم سماع كلام واضح في المقطع.")
 
         except Exception as e:
-            print(f"خطأ في تحليل الصوت: {e}")
+            await send_log(self.log_channel, f"❌ [AI Error] خطأ في تحليل الصوت: {e}")
 
     def find_member(self, name: str):
         name = name.lower().strip()
@@ -307,7 +335,7 @@ class VoiceCommandSink(voice_recv.AudioSink):
 
             elif action == "clear_messages":
                 amount = int(params.get("amount", 10))
-                deleted = await self.text_channel.purge(limit=amount + 1)
+                deleted = await self.log_channel.purge(limit=amount + 1)
                 return f"تم مسح {len(deleted) - 1} رسالة"
 
             elif action == "send_message":
@@ -317,14 +345,14 @@ class VoiceCommandSink(voice_recv.AudioSink):
                     lambda c: c_name in c.name.lower() and isinstance(c, discord.TextChannel),
                     self.guild.channels
                 )
-                target_ch = channel if channel else self.text_channel
+                target_ch = channel if channel else self.log_channel
                 await target_ch.send(content)
                 return f"تم إرسال الرسالة إلى {target_ch.name}"
 
         except discord.Forbidden:
             return "البوت ما عنده صلاحية كافية لتنفيذ هذا الأمر"
         except Exception as e:
-            print(f"Execution error: {e}")
+            await send_log(self.log_channel, f"❌ [Execution Error]: {e}")
             return "صار خطأ أثناء تنفيذ الأمر"
         return ""
 
@@ -345,20 +373,24 @@ async def listen(ctx):
         await ctx.voice_client.disconnect()
 
     vc = await channel.connect(cls=voice_recv.VoiceRecvClient)
-    sink = VoiceCommandSink(bot.loop, ctx.guild, ctx.channel, vc)
+    # إرسال اللوك في شات الروم الصوتي نفسه (أو الشات الحالي كاحتياط)
+    log_channel = channel if hasattr(channel, "send") else ctx.channel
+
+    sink = VoiceCommandSink(bot.loop, ctx.guild, log_channel, vc)
     vc.listen(sink)
-    await ctx.send(f"🎧 دخلت روم **{channel.name}** وبدأت أستمع وأرد صوتياً!")
-    await speak_in_voice(vc, "هلا بيك، أني جاهز وأسمع أوامرك")
+    await send_log(log_channel, f"🎧 دخلت روم {channel.name} وبدأت أستمع وأرسل اللوك هنا.")
+    await speak_in_voice(vc, "هلا بيك، أني جاهز وأسمع أوامرك", log_channel)
 
 @bot.command()
 async def stop(ctx):
     if ctx.author.id != ADMIN_ID:
         return
     if ctx.voice_client:
-        await speak_in_voice(ctx.voice_client, "مع السلامة")
+        log_channel = ctx.voice_client.channel if hasattr(ctx.voice_client.channel, "send") else ctx.channel
+        await speak_in_voice(ctx.voice_client, "مع السلامة", log_channel)
         ctx.voice_client.stop_listening()
         await ctx.voice_client.disconnect()
-        await ctx.send("👋 تم إيقاف الاستماع والخروج.")
+        await send_log(log_channel, "👋 تم إيقاف الاستماع والخروج.")
 
 if __name__ == "__main__":
     bot.run(DISCORD_TOKEN)
