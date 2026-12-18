@@ -1,19 +1,18 @@
-FROM python:3.11-slim
+FROM node:20-slim
 
-# تثبيت ffmpeg ومكتبات الصوت المطلوبة لدسكورد
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    libopus0 \
-    libffi-dev \
-    libnacl-dev \
-    gcc \
+    python3 \
+    make \
+    g++ \
+    libopus-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY package.json .
+RUN npm install
 
-COPY bot.py .
+COPY index.js .
 
-CMD ["python", "-u", "bot.py"]
+CMD ["npm", "start"]
