@@ -61,7 +61,7 @@ async def send_log(channel, message: str):
 
 
 async def speak_in_voice(vc: voice_recv.VoiceRecvClient, text: str, log_channel=None):
-    """يحول النص إلى صوت عربي ويشغله داخل الروم الصوتي مع إرسال لوك للروم"""
+    """يحول النص إلى صوت عربي ويشغله داخل الروم الصوتي باستخدام Opus مباشرة"""
     if not vc or not vc.is_connected() or not text:
         return
 
@@ -92,15 +92,13 @@ async def speak_in_voice(vc: voice_recv.VoiceRecvClient, text: str, log_channel=
                 )
             bot.loop.call_soon_threadsafe(done_event.set)
 
-        audio_source = discord.FFmpegPCMAudio(
+        audio_source = await discord.FFmpegOpusAudio.from_probe(
             tmp_path,
-            before_options="-nostdin",
-            options="-vn -ar 48000 -ac 2 -f s16le"
+            method="fallback"
         )
-        audio_source = discord.PCMVolumeTransformer(audio_source, volume=1.5)
-
         vc.play(audio_source, after=after_playing)
         await done_event.wait()
+
     except Exception as e:
         await send_log(log_channel, f"❌ [TTS Error] {e}")
     finally:
@@ -147,7 +145,8 @@ class VoiceCommandSink(voice_recv.AudioSink):
             if self.is_recording and not self.processing:
                 if time.time() - self.last_packet_time > 1.4:
                     buf_len = len(self.audio_buffer)
-                    if buf_len > 48000 * 2 * 2 * 0.7:
+                    # تجاهل الضوضاء القصيرة أقل من 1.2 ثانية
+                    if buf_len > 48000 * 2 * 2 * 1.2:
                         self.processing = True
                         raw_pcm = bytes(self.audio_buffer)
                         self.audio_buffer.clear()
@@ -170,6 +169,15 @@ class VoiceCommandSink(voice_recv.AudioSink):
 
     async def process_audio(self, raw_pcm: bytes):
         wav_bytes = self.pcm_to_wav(raw_pcm)
+
+        # إرسال ملف الصوت المسجل للشات للتأكد من جودته
+        try:
+            await self.log_channel.send(
+                content="🎧 **ملف الصوت المسجل (للتشخيص):**",
+                file=discord.File(io.BytesIO(wav_bytes), filename="debug_voice.wav")
+            )
+        except Exception as e:
+            print(f"فشل إرسال ملف debug_voice.wav: {e}")
 
         channels_list = [f"{c.name} ({'voice' if isinstance(c, discord.VoiceChannel) else 'text'})" for c in self.guild.channels]
         roles_list = [r.name for r in self.guild.roles if r.name != "@everyone"]
@@ -373,7 +381,6 @@ async def listen(ctx):
         await ctx.voice_client.disconnect()
 
     vc = await channel.connect(cls=voice_recv.VoiceRecvClient)
-    # إرسال اللوك في شات الروم الصوتي نفسه (أو الشات الحالي كاحتياط)
     log_channel = channel if hasattr(channel, "send") else ctx.channel
 
     sink = VoiceCommandSink(bot.loop, ctx.guild, log_channel, vc)
