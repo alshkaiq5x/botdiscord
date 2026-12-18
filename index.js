@@ -52,6 +52,17 @@ let currentPlayer = null;
 let isSpeaking = false;
 let isProcessing = false;
 
+// ذاكرة قصيرة لحفظ آخر 6 محادثات/أوامر حتى يفهم البوت السياق ("احذفه"، "اقفله"، إلخ)
+const conversationHistory = [];
+const MAX_HISTORY = 6;
+
+function addToHistory(userText, botActionSummary) {
+  conversationHistory.push({ user: userText, bot: botActionSummary });
+  if (conversationHistory.length > MAX_HISTORY) {
+    conversationHistory.shift();
+  }
+}
+
 async function sendLog(channel, text) {
   console.log(text);
   if (channel && channel.send) {
@@ -158,68 +169,97 @@ function pcmToWavBuffer(pcmBuffer) {
 }
 
 function buildPrompt(guild) {
+  const vcId = currentConnection?.joinConfig?.channelId;
+  const currentVC = vcId ? guild.channels.cache.get(vcId) : null;
+  const membersInVC = currentVC
+    ? currentVC.members.map((m) => `${m.displayName} (${m.user.username})`).join(", ")
+    : "لا يوجد";
+
   const channels = guild.channels.cache
-    .map((c) => `${c.name} (${c.type === ChannelType.GuildVoice ? "voice" : "text"})`)
+    .map((c) => {
+      const t =
+        c.type === ChannelType.GuildVoice
+          ? "voice"
+          : c.type === ChannelType.GuildCategory
+          ? "category"
+          : "text";
+      return `${c.name} (${t})`;
+    })
     .slice(0, 50)
     .join(", ");
+
   const roles = guild.roles.cache
     .filter((r) => r.name !== "@everyone")
     .map((r) => r.name)
     .slice(0, 50)
     .join(", ");
+
   const members = guild.members.cache
     .map((m) => `${m.displayName} (${m.user.username})`)
     .slice(0, 80)
     .join(", ");
 
-  return `
-أنت نظام ذكاء اصطناعي فائق الدقة لإدارة سيرفر دسكورد بالكامل من خلال الأوامر الصوتية.
-مهمتك:
-1. استمع جيداً للصوت باللغة العربية الفصحى أو اللهجة العراقية/الخليجية/الإنجليزية، وافهم القصد بدقة حتى لو كان النطق سريعاً أو مختصراً.
-2. طابق أسماء الأعضاء والرتب والقنوات مع القوائم الفعلية للسيرفر أدناه (اختر أقرب تطابق).
-3. إذا طلب المستخدم أكثر من أمر في نفس الجملة (مثال: "سوي روم ألعاب وانقل علي إله")، أضفها كلها داخل مصفوفة "actions" بالترتيب.
-4. رد بصيغة JSON فقط بدون أي نص إضافي أو علامات markdown:
+  const historyText = conversationHistory.length
+    ? conversationHistory.map((h) => `- المستخدم قال: "${h.user}" | البوت فعل/رد: "${h.bot}"`).join("\n")
+    : "لا توجد محادثات سابقة بعد.";
 
-معلومات السيرفر الحالية:
+  return `
+أنت مساعد ذكاء اصطناعي خارق الذكاء، تتحدث بلهجة عراقية ودودة ومختصرة، وتدير سيرفر دسكورد بالكامل بالصوت.
+قواعدك:
+1. استمع للصوت بدقة وافهم قصد المستخدم حتى لو تكلم بالعامية العراقية أو اختصر أو قال ضمائر مثل ("احذفه"، "انقله"، "اقفلها").
+2. اعتمد على (سجل المحادثات السابقة) لفهم الضمائر وما يقصد به المستخدم.
+3. إذا طلب المستخدم أكثر من أمر بجملة واحدة، نفّذها كلها داخل مصفوفة "actions" بالترتيب.
+4. إذا سألك المستخدم سؤالاً (مثل: "كم عضو بالسيرفر؟" أو "منو يمي بالروم؟") أو أراد الدردشة/الاقتراح، لا تنفذ أمراً إدارياً بل ضع إجابتك الذكية والمختصرة داخل حقل "reply".
+5. رد بصيغة JSON فقط بدون أي نص إضافي أو علامات markdown.
+
+معلومات السيرفر المباشرة:
 - اسم السيرفر: ${guild.name}
+- عدد الأعضاء الكلي: ${guild.memberCount}
+- الروم الصوتي الحالي: ${currentVC ? currentVC.name : "غير متصل"}
+- الموجودون في الروم الصوتي الحالي: ${membersInVC}
 - القنوات: ${channels}
 - الرتب: ${roles}
 - الأعضاء: ${members}
 
-صيغة الرد المطلوبة:
+سجل المحادثات السابقة (للسياق):
+${historyText}
+
+صيغة الرد JSON:
 {
   "transcript": "ما قاله المستخدم بالضبط",
+  "reply": "رد ذكي ومختصر بالعربي العراقي ليقوله البوت صوتياً (اختياري، مفيد للأسئلة والتأكيد)",
   "actions": [
     { "action": "اسم_الأمر", "params": { } }
   ]
 }
 
-إذا كان الكلام عادياً وليس أمراً لإدارة السيرفر، ارجع "actions": [].
-
-الأوامر المتاحة:
-1. "create_text_channel" -> {"name": "اسم-الروم"}
-2. "create_voice_channel" -> {"name": "اسم الروم الصوتي"}
-3. "delete_channel" -> {"name": "اسم الروم"}
-4. "rename_channel" -> {"old_name": "الاسم الحالي", "new_name": "الاسم الجديد"}
-5. "lock_channel" -> {"name": "اسم الروم"} (قفل الشات)
-6. "unlock_channel" -> {"name": "اسم الروم"} (فتح الشات)
-7. "create_role" -> {"name": "اسم الرتبة", "color": "#ff0000"}
-8. "delete_role" -> {"name": "اسم الرتبة"}
-9. "give_role" -> {"member_name": "اسم العضو", "role_name": "اسم الرتبة"}
-10. "remove_role" -> {"member_name": "اسم العضو", "role_name": "اسم الرتبة"}
-11. "set_nickname" -> {"member_name": "اسم العضو", "nickname": "اللقب الجديد"}
-12. "mute_member" -> {"member_name": "اسم العضو", "mute": true}
-13. "deafen_member" -> {"member_name": "اسم العضو", "deafen": true}
-14. "timeout_member" -> {"member_name": "اسم العضو", "minutes": 10, "reason": "السبب"}
-15. "move_member" -> {"member_name": "اسم العضو", "channel_name": "اسم الروم الصوتي الهدف"}
-16. "disconnect_member" -> {"member_name": "اسم العضو"}
-17. "mute_all" -> {} (ميوت لكل اللي بالروم الصوتي الحالي)
-18. "unmute_all" -> {} (فك الميوت عن الكل بالروم الصوتي الحالي)
-19. "kick_member" -> {"member_name": "اسم العضو", "reason": "السبب"}
-20. "ban_member" -> {"member_name": "اسم العضو", "reason": "السبب"}
-21. "clear_messages" -> {"amount": 10}
-22. "send_message" -> {"channel_name": "اسم الروم", "content": "نص الرسالة"}
-23. "rename_server" -> {"name": "الاسم الجديد للسيرفر"}
+الأوامر المتاحة داخل "actions":
+1. "create_category" -> {"name": "اسم الكاتيجوري"}
+2. "create_text_channel" -> {"name": "اسم-الروم", "category_name": "اختياري"}
+3. "create_voice_channel" -> {"name": "اسم الروم الصوتي", "category_name": "اختياري", "user_limit": 0}
+4. "set_voice_limit" -> {"name": "اسم الروم الصوتي", "limit": 5}
+5. "set_slowmode" -> {"name": "اسم الروم الكتابي", "seconds": 10}
+6. "delete_channel" -> {"name": "اسم الروم"}
+7. "rename_channel" -> {"old_name": "الاسم الحالي", "new_name": "الاسم الجديد"}
+8. "lock_channel" -> {"name": "اسم الروم"}
+9. "unlock_channel" -> {"name": "اسم الروم"}
+10. "create_role" -> {"name": "اسم الرتبة", "color": "#ff0000"}
+11. "delete_role" -> {"name": "اسم الرتبة"}
+12. "give_role" -> {"member_name": "اسم العضو", "role_name": "اسم الرتبة"}
+13. "remove_role" -> {"member_name": "اسم العضو", "role_name": "اسم الرتبة"}
+14. "set_nickname" -> {"member_name": "اسم العضو", "nickname": "اللقب الجديد"}
+15. "mute_member" -> {"member_name": "اسم العضو", "mute": true}
+16. "deafen_member" -> {"member_name": "اسم العضو", "deafen": true}
+17. "timeout_member" -> {"member_name": "اسم العضو", "minutes": 10, "reason": "السبب"}
+18. "move_member" -> {"member_name": "اسم العضو", "channel_name": "اسم الروم الصوتي الهدف"}
+19. "disconnect_member" -> {"member_name": "اسم العضو"}
+20. "mute_all" -> {"except_name": "اختياري"}
+21. "unmute_all" -> {}
+22. "kick_member" -> {"member_name": "اسم العضو", "reason": "السبب"}
+23. "ban_member" -> {"member_name": "اسم العضو", "reason": "السبب"}
+24. "clear_messages" -> {"amount": 10}
+25. "send_message" -> {"channel_name": "اسم الروم", "content": "نص الرسالة"}
+26. "rename_server" -> {"name": "الاسم الجديد للسيرفر"}
 `;
 }
 
@@ -262,15 +302,48 @@ function findRole(guild, name) {
 async function executeAction(guild, logChannel, action, params = {}) {
   try {
     switch (action) {
+      case "create_category": {
+        const name = params.name || "New Category";
+        await guild.channels.create({ name, type: ChannelType.GuildCategory });
+        return `تم إنشاء قسم ${name}`;
+      }
       case "create_text_channel": {
         const name = (params.name || "new-channel").replace(/\s+/g, "-");
-        await guild.channels.create({ name, type: ChannelType.GuildText });
+        const parent = params.category_name
+          ? findChannel(guild, params.category_name, ChannelType.GuildCategory)
+          : null;
+        await guild.channels.create({
+          name,
+          type: ChannelType.GuildText,
+          parent: parent ? parent.id : undefined,
+        });
         return `تم إنشاء الروم الكتابي ${name}`;
       }
       case "create_voice_channel": {
         const name = params.name || "New Voice";
-        await guild.channels.create({ name, type: ChannelType.GuildVoice });
+        const parent = params.category_name
+          ? findChannel(guild, params.category_name, ChannelType.GuildCategory)
+          : null;
+        await guild.channels.create({
+          name,
+          type: ChannelType.GuildVoice,
+          parent: parent ? parent.id : undefined,
+          userLimit: parseInt(params.user_limit || 0, 10),
+        });
         return `تم إنشاء الروم الصوتي ${name}`;
+      }
+      case "set_voice_limit": {
+        const ch = findChannel(guild, params.name, ChannelType.GuildVoice);
+        if (!ch) return `ما لگيت روم صوتي باسم ${params.name}`;
+        const limit = parseInt(params.limit || 0, 10);
+        await ch.setUserLimit(limit);
+        return `تم تحديد الحد الأقصى لروم ${ch.name} إلى ${limit === 0 ? "مفتوح" : limit}`;
+      }
+      case "set_slowmode": {
+        const ch = findChannel(guild, params.name, ChannelType.GuildText) || logChannel;
+        const sec = parseInt(params.seconds || 0, 10);
+        await ch.setRateLimitPerUser(sec);
+        return `تم تعديل الوضع البطيء في ${ch.name} إلى ${sec} ثانية`;
       }
       case "delete_channel": {
         const ch = findChannel(guild, params.name);
@@ -372,12 +445,17 @@ async function executeAction(guild, logChannel, action, params = {}) {
         const vcId = currentConnection?.joinConfig?.channelId;
         const vc = vcId ? guild.channels.cache.get(vcId) : null;
         if (!vc) return "البوت مو داخل روم صوتي";
+        const exceptMember = params.except_name ? findMember(guild, params.except_name) : null;
         for (const [, m] of vc.members) {
-          if (m.id !== ADMIN_ID && m.id !== client.user.id) {
+          if (m.id !== ADMIN_ID && m.id !== client.user.id && (!exceptMember || m.id !== exceptMember.id)) {
             await m.voice.setMute(mute).catch(() => {});
           }
         }
-        return mute ? "تم إعطاء ميوت لجميع اللي بالروم" : "تم فك الميوت عن الكل بالروم";
+        return mute
+          ? exceptMember
+            ? `تم إعطاء ميوت للكل ما عدا ${exceptMember.displayName}`
+            : "تم إعطاء ميوت لجميع اللي بالروم"
+          : "تم فك الميوت عن الكل بالروم";
       }
       case "kick_member": {
         const member = findMember(guild, params.member_name);
@@ -435,20 +513,27 @@ async function processVoiceAudio(guild, logChannel, connection, wavBuffer) {
     });
 
     const data = JSON.parse(response.text);
-    const transcript = data.transcript || "";
+    const transcript = (data.transcript || "").trim();
+    const reply = (data.reply || "").trim();
     const actions = Array.isArray(data.actions) ? data.actions : [];
 
     if (actions.length > 0) {
       await sendLog(logChannel, `🤖 [AI] سمعت: ${transcript}\n⚙️ [الأوامر]: ${JSON.stringify(actions)}`);
-      const replies = [];
+      const results = [];
       for (const item of actions) {
         const res = await executeAction(guild, logChannel, item.action, item.params || {});
-        if (res) replies.push(res);
+        if (res) results.push(res);
       }
-      if (replies.length > 0) {
-        await speakInVoice(connection, replies.join("، و"), logChannel);
+      const spokenText = results.length > 0 ? results.join("، و") : reply;
+      addToHistory(transcript, spokenText || JSON.stringify(actions));
+      if (spokenText) {
+        await speakInVoice(connection, spokenText, logChannel);
       }
-    } else if (transcript.trim()) {
+    } else if (reply) {
+      await sendLog(logChannel, `💬 [سؤال/محادثة]: ${transcript}\n🤖 [الرد]: ${reply}`);
+      addToHistory(transcript, reply);
+      await speakInVoice(connection, reply, logChannel);
+    } else if (transcript) {
       await sendLog(logChannel, `💬 [كلام عادي]: ${transcript}`);
     } else {
       await sendLog(logChannel, "ℹ️ [AI] لم يتم سماع كلام واضح في المقطع.");
@@ -532,10 +617,10 @@ client.on("messageCreate", async (message) => {
       });
 
       await entersState(currentConnection, VoiceConnectionStatus.Ready, 20000);
-      await sendLog(message.channel, `🎧 دخلت روم ${voiceChannel.name} وبدأت الاستماع الدقيق لجميع الأوامر!`);
+      await sendLog(message.channel, `🎧 دخلت روم ${voiceChannel.name} وبدأت الاستماع الذكي مع ذاكرة المحادثة!`);
 
       startListening(currentConnection, message.guild, message.channel);
-      await speakInVoice(currentConnection, "هلا بيك، أني جاهز وأسمع جميع أوامرك بدقة", message.channel);
+      await speakInVoice(currentConnection, "هلا بيك، أني جاهز وأتذكّر كلامك وأنفذ كل أوامرك", message.channel);
     } catch (err) {
       await sendLog(message.channel, `❌ [Voice Error]: ${err.message}`);
     }
