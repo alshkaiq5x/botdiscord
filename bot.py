@@ -5,11 +5,30 @@ import wave
 import io
 import asyncio
 import tempfile
+import logging
 import edge_tts
 import discord
 from discord.ext import commands, voice_recv
+import discord.ext.voice_recv.opus as _vr_opus
 from google import genai
 from google.genai import types
+
+# ================= تنظيف الـ Logs من الرسائل المزعجة =================
+logging.getLogger("discord.ext.voice_recv.gateway").setLevel(logging.WARNING)
+logging.getLogger("discord.ext.voice_recv.reader").setLevel(logging.WARNING)
+
+# ================= إصلاح خطأ OpusError: corrupted stream =================
+_original_decode_packet = _vr_opus.PacketDecoder._decode_packet
+
+def _safe_decode_packet(self, packet):
+    try:
+        return _original_decode_packet(self, packet)
+    except Exception:
+        # تجاهل الحزم التالفة أو المشفّرة لتجنب توقف البوت عن الاستماع
+        return packet, b""
+
+_vr_opus.PacketDecoder._decode_packet = _safe_decode_packet
+# =========================================================================
 
 # ================= الإعدادات من متغيرات البيئة في Railway =================
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -85,6 +104,8 @@ class VoiceCommandSink(voice_recv.AudioSink):
 
     def write(self, user, data: voice_recv.VoiceData):
         if user is None or user.id != ADMIN_ID or self.processing or self.vc.is_playing():
+            return
+        if not data.pcm:
             return
         self.audio_buffer.extend(data.pcm)
         self.last_packet_time = time.time()
