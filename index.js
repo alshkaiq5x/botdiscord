@@ -6,6 +6,7 @@ const {
   Client,
   GatewayIntentBits,
   ChannelType,
+  PermissionsBitField,
 } = require("discord.js");
 const {
   joinVoiceChannel,
@@ -62,9 +63,6 @@ async function sendLog(channel, text) {
   }
 }
 
-/**
- * تحويل النص إلى صوت عربي وتشغيله داخل الروم الصوتي عبر FFmpeg PCM خام
- */
 async function speakInVoice(connection, text, logChannel) {
   if (!connection || !text) return;
   const tmpFile = path.join(os.tmpdir(), `tts_${Date.now()}.mp3`);
@@ -85,17 +83,13 @@ async function speakInVoice(connection, text, logChannel) {
 
     const stats = fs.statSync(tmpFile);
     await sendLog(logChannel, `🔊 [TTS] الحجم: ${stats.size} بايت | النص: ${text}`);
-    if (stats.size === 0) {
-      await sendLog(logChannel, "⚠️ [TTS] الملف الصوتي فارغ!");
-      return;
-    }
+    if (stats.size === 0) return;
 
     if (!currentPlayer) {
       currentPlayer = createAudioPlayer();
       connection.subscribe(currentPlayer);
     }
 
-    // تحويل MP3 إلى PCM 48kHz Stereo خام عبر FFmpeg
     const ffmpegTranscoder = new prism.FFmpeg({
       args: [
         "-i", tmpFile,
@@ -120,10 +114,7 @@ async function speakInVoice(connection, text, logChannel) {
         currentPlayer.removeListener(AudioPlayerStatus.Idle, onIdle);
         currentPlayer.removeListener("error", onError);
       };
-      const onIdle = () => {
-        cleanup();
-        resolve();
-      };
+      const onIdle = () => { cleanup(); resolve(); };
       const onError = (err) => {
         sendLog(logChannel, `❌ [AudioPlayer Error]: ${err.message}`);
         cleanup();
@@ -136,15 +127,10 @@ async function speakInVoice(connection, text, logChannel) {
     await sendLog(logChannel, `❌ [TTS Error]: ${err.message}`);
   } finally {
     isSpeaking = false;
-    if (fs.existsSync(tmpFile)) {
-      fs.unlink(tmpFile, () => {});
-    }
+    if (fs.existsSync(tmpFile)) fs.unlink(tmpFile, () => {});
   }
 }
 
-/**
- * إضافة ترويسة WAV لبيانات PCM الخام
- */
 function pcmToWavBuffer(pcmBuffer) {
   const sampleRate = 48000;
   const numChannels = 2;
@@ -171,69 +157,108 @@ function pcmToWavBuffer(pcmBuffer) {
   return Buffer.concat([header, pcmBuffer]);
 }
 
-/**
- * بناء التعليمات للذكاء الاصطناعي
- */
 function buildPrompt(guild) {
   const channels = guild.channels.cache
     .map((c) => `${c.name} (${c.type === ChannelType.GuildVoice ? "voice" : "text"})`)
-    .slice(0, 25)
+    .slice(0, 50)
     .join(", ");
   const roles = guild.roles.cache
     .filter((r) => r.name !== "@everyone")
     .map((r) => r.name)
-    .slice(0, 25)
+    .slice(0, 50)
     .join(", ");
   const members = guild.members.cache
     .map((m) => `${m.displayName} (${m.user.username})`)
-    .slice(0, 40)
+    .slice(0, 80)
     .join(", ");
 
   return `
-أنت مساعد ذكاء اصطناعي تدير سيرفر دسكورد. استمع للصوت باللغة العربية (أو اللهجة العراقية/الخليجية) وحلل الأمر المطلوب.
+أنت نظام ذكاء اصطناعي فائق الدقة لإدارة سيرفر دسكورد بالكامل من خلال الأوامر الصوتية.
+مهمتك:
+1. استمع جيداً للصوت باللغة العربية الفصحى أو اللهجة العراقية/الخليجية/الإنجليزية، وافهم القصد بدقة حتى لو كان النطق سريعاً أو مختصراً.
+2. طابق أسماء الأعضاء والرتب والقنوات مع القوائم الفعلية للسيرفر أدناه (اختر أقرب تطابق).
+3. إذا طلب المستخدم أكثر من أمر في نفس الجملة (مثال: "سوي روم ألعاب وانقل علي إله")، أضفها كلها داخل مصفوفة "actions" بالترتيب.
+4. رد بصيغة JSON فقط بدون أي نص إضافي أو علامات markdown:
+
 معلومات السيرفر الحالية:
+- اسم السيرفر: ${guild.name}
 - القنوات: ${channels}
 - الرتب: ${roles}
 - الأعضاء: ${members}
 
-يجب أن ترد بصيغة JSON فقط بدون أي نص إضافي أو علامات markdown:
+صيغة الرد المطلوبة:
 {
   "transcript": "ما قاله المستخدم بالضبط",
-  "action": "اسم الأمر من القائمة أدناه أو none",
-  "params": { "معلومات الأمر" }
+  "actions": [
+    { "action": "اسم_الأمر", "params": { } }
+  ]
 }
 
-الأوامر المتاحة (action):
-1. "create_text_channel" -> params: {"name": "اسم-الروم"}
-2. "create_voice_channel" -> params: {"name": "اسم الروم الصوتي"}
-3. "delete_channel" -> params: {"name": "اسم الروم"}
-4. "create_role" -> params: {"name": "اسم الرتبة", "color": "#ff0000"}
-5. "give_role" -> params: {"member_name": "اسم العضو", "role_name": "اسم الرتبة"}
-6. "mute_member" -> params: {"member_name": "اسم العضو", "mute": true}
-7. "deafen_member" -> params: {"member_name": "اسم العضو", "deafen": true}
-8. "move_member" -> params: {"member_name": "اسم العضو", "channel_name": "اسم الروم الصوتي الهدف"}
-9. "disconnect_member" -> params: {"member_name": "اسم العضو"}
-10. "kick_member" -> params: {"member_name": "اسم العضو", "reason": "السبب"}
-11. "ban_member" -> params: {"member_name": "اسم العضو", "reason": "السبب"}
-12. "clear_messages" -> params: {"amount": 10}
-13. "send_message" -> params: {"channel_name": "اسم الروم", "content": "نص الرسالة"}
-14. "none" -> إذا كان الكلام عادياً وليس أمراً لإدارة السيرفر.
+إذا كان الكلام عادياً وليس أمراً لإدارة السيرفر، ارجع "actions": [].
+
+الأوامر المتاحة:
+1. "create_text_channel" -> {"name": "اسم-الروم"}
+2. "create_voice_channel" -> {"name": "اسم الروم الصوتي"}
+3. "delete_channel" -> {"name": "اسم الروم"}
+4. "rename_channel" -> {"old_name": "الاسم الحالي", "new_name": "الاسم الجديد"}
+5. "lock_channel" -> {"name": "اسم الروم"} (قفل الشات)
+6. "unlock_channel" -> {"name": "اسم الروم"} (فتح الشات)
+7. "create_role" -> {"name": "اسم الرتبة", "color": "#ff0000"}
+8. "delete_role" -> {"name": "اسم الرتبة"}
+9. "give_role" -> {"member_name": "اسم العضو", "role_name": "اسم الرتبة"}
+10. "remove_role" -> {"member_name": "اسم العضو", "role_name": "اسم الرتبة"}
+11. "set_nickname" -> {"member_name": "اسم العضو", "nickname": "اللقب الجديد"}
+12. "mute_member" -> {"member_name": "اسم العضو", "mute": true}
+13. "deafen_member" -> {"member_name": "اسم العضو", "deafen": true}
+14. "timeout_member" -> {"member_name": "اسم العضو", "minutes": 10, "reason": "السبب"}
+15. "move_member" -> {"member_name": "اسم العضو", "channel_name": "اسم الروم الصوتي الهدف"}
+16. "disconnect_member" -> {"member_name": "اسم العضو"}
+17. "mute_all" -> {} (ميوت لكل اللي بالروم الصوتي الحالي)
+18. "unmute_all" -> {} (فك الميوت عن الكل بالروم الصوتي الحالي)
+19. "kick_member" -> {"member_name": "اسم العضو", "reason": "السبب"}
+20. "ban_member" -> {"member_name": "اسم العضو", "reason": "السبب"}
+21. "clear_messages" -> {"amount": 10}
+22. "send_message" -> {"channel_name": "اسم الروم", "content": "نص الرسالة"}
+23. "rename_server" -> {"name": "الاسم الجديد للسيرفر"}
 `;
 }
 
 function findMember(guild, name) {
   const target = (name || "").toLowerCase().trim();
   if (!target) return null;
-  return guild.members.cache.find(
-    (m) =>
-      m.displayName.toLowerCase().includes(target) ||
-      m.user.username.toLowerCase().includes(target)
+  return (
+    guild.members.cache.find(
+      (m) =>
+        m.displayName.toLowerCase() === target ||
+        m.user.username.toLowerCase() === target
+    ) ||
+    guild.members.cache.find(
+      (m) =>
+        m.displayName.toLowerCase().includes(target) ||
+        m.user.username.toLowerCase().includes(target)
+    )
   );
 }
 
-/**
- * تنفيذ الأوامر داخل السيرفر
- */
+function findChannel(guild, name, type = null) {
+  const target = (name || "").toLowerCase().trim();
+  if (!target) return null;
+  const list = type ? guild.channels.cache.filter((c) => c.type === type) : guild.channels.cache;
+  return (
+    list.find((c) => c.name.toLowerCase() === target) ||
+    list.find((c) => c.name.toLowerCase().includes(target))
+  );
+}
+
+function findRole(guild, name) {
+  const target = (name || "").toLowerCase().trim();
+  if (!target) return null;
+  return (
+    guild.roles.cache.find((r) => r.name.toLowerCase() === target) ||
+    guild.roles.cache.find((r) => r.name.toLowerCase().includes(target))
+  );
+}
+
 async function executeAction(guild, logChannel, action, params = {}) {
   try {
     switch (action) {
@@ -248,26 +273,63 @@ async function executeAction(guild, logChannel, action, params = {}) {
         return `تم إنشاء الروم الصوتي ${name}`;
       }
       case "delete_channel": {
-        const target = (params.name || "").toLowerCase();
-        const ch = guild.channels.cache.find((c) => c.name.toLowerCase().includes(target));
-        if (!ch) return `ما لگيت قناة باسم ${target}`;
+        const ch = findChannel(guild, params.name);
+        if (!ch) return `ما لگيت قناة باسم ${params.name}`;
         const cname = ch.name;
         await ch.delete();
         return `تم حذف قناة ${cname}`;
       }
+      case "rename_channel": {
+        const ch = findChannel(guild, params.old_name);
+        if (!ch) return `ما لگيت قناة باسم ${params.old_name}`;
+        await ch.setName(params.new_name);
+        return `تم تغيير اسم القناة إلى ${params.new_name}`;
+      }
+      case "lock_channel": {
+        const ch = findChannel(guild, params.name) || logChannel;
+        await ch.permissionOverwrites.edit(guild.roles.everyone, {
+          [PermissionsBitField.Flags.SendMessages]: false,
+        });
+        return `تم قفل روم ${ch.name}`;
+      }
+      case "unlock_channel": {
+        const ch = findChannel(guild, params.name) || logChannel;
+        await ch.permissionOverwrites.edit(guild.roles.everyone, {
+          [PermissionsBitField.Flags.SendMessages]: true,
+        });
+        return `تم فتح روم ${ch.name}`;
+      }
       case "create_role": {
         const name = params.name || "New Role";
-        const color = params.color || "#3498db";
-        await guild.roles.create({ name, color });
+        await guild.roles.create({ name, color: params.color || "#3498db" });
         return `تم إنشاء رتبة ${name}`;
+      }
+      case "delete_role": {
+        const role = findRole(guild, params.name);
+        if (!role) return `ما لگيت رتبة باسم ${params.name}`;
+        const rname = role.name;
+        await role.delete();
+        return `تم حذف رتبة ${rname}`;
       }
       case "give_role": {
         const member = findMember(guild, params.member_name);
-        const rName = (params.role_name || "").toLowerCase();
-        const role = guild.roles.cache.find((r) => r.name.toLowerCase().includes(rName));
+        const role = findRole(guild, params.role_name);
         if (!member || !role) return "ما لگيت العضو أو الرتبة المطلوبة";
         await member.roles.add(role);
         return `تم إعطاء رتبة ${role.name} للعضو ${member.displayName}`;
+      }
+      case "remove_role": {
+        const member = findMember(guild, params.member_name);
+        const role = findRole(guild, params.role_name);
+        if (!member || !role) return "ما لگيت العضو أو الرتبة المطلوبة";
+        await member.roles.remove(role);
+        return `تم سحب رتبة ${role.name} من ${member.displayName}`;
+      }
+      case "set_nickname": {
+        const member = findMember(guild, params.member_name);
+        if (!member) return `ما لگيت عضو باسم ${params.member_name}`;
+        await member.setNickname(params.nickname || null);
+        return `تم تغيير اسم ${member.user.username} إلى ${params.nickname}`;
       }
       case "mute_member": {
         const member = findMember(guild, params.member_name);
@@ -283,14 +345,18 @@ async function executeAction(guild, logChannel, action, params = {}) {
         await member.voice.setDeaf(deaf);
         return `تم ${deaf ? "إعطاء ديفن إلى" : "فك الديفن عن"} ${member.displayName}`;
       }
+      case "timeout_member": {
+        const member = findMember(guild, params.member_name);
+        if (!member) return `ما لگيت عضو باسم ${params.member_name}`;
+        const mins = parseInt(params.minutes || 10, 10);
+        await member.timeout(mins * 60 * 1000, params.reason || "أمر صوتي من الإدارة");
+        return `تم إعطاء تايم آوت إلى ${member.displayName} لمدة ${mins} دقيقة`;
+      }
       case "move_member": {
         const member = findMember(guild, params.member_name);
-        const cName = (params.channel_name || "").toLowerCase();
-        const targetCh = guild.channels.cache.find(
-          (c) => c.type === ChannelType.GuildVoice && c.name.toLowerCase().includes(cName)
-        );
+        const targetCh = findChannel(guild, params.channel_name, ChannelType.GuildVoice);
         if (!member || !member.voice.channel) return "العضو غير موجود أو مو داخل روم صوتي";
-        if (!targetCh) return `ما لگيت روم صوتي باسم ${cName}`;
+        if (!targetCh) return `ما لگيت روم صوتي باسم ${params.channel_name}`;
         await member.voice.setChannel(targetCh);
         return `تم نقل ${member.displayName} إلى روم ${targetCh.name}`;
       }
@@ -299,6 +365,19 @@ async function executeAction(guild, logChannel, action, params = {}) {
         if (!member || !member.voice.channel) return "العضو غير موجود أو مو داخل روم صوتي";
         await member.voice.disconnect();
         return `تم فصل ${member.displayName} من الروم الصوتي`;
+      }
+      case "mute_all":
+      case "unmute_all": {
+        const mute = action === "mute_all";
+        const vcId = currentConnection?.joinConfig?.channelId;
+        const vc = vcId ? guild.channels.cache.get(vcId) : null;
+        if (!vc) return "البوت مو داخل روم صوتي";
+        for (const [, m] of vc.members) {
+          if (m.id !== ADMIN_ID && m.id !== client.user.id) {
+            await m.voice.setMute(mute).catch(() => {});
+          }
+        }
+        return mute ? "تم إعطاء ميوت لجميع اللي بالروم" : "تم فك الميوت عن الكل بالروم";
       }
       case "kick_member": {
         const member = findMember(guild, params.member_name);
@@ -318,13 +397,14 @@ async function executeAction(guild, logChannel, action, params = {}) {
         return `تم مسح ${deleted.size} رسالة`;
       }
       case "send_message": {
-        const cName = (params.channel_name || "").toLowerCase();
-        const ch = guild.channels.cache.find(
-          (c) => c.type === ChannelType.GuildText && c.name.toLowerCase().includes(cName)
-        );
-        const target = ch || logChannel;
-        await target.send(params.content || "");
-        return `تم إرسال الرسالة إلى ${target.name}`;
+        const ch = findChannel(guild, params.channel_name, ChannelType.GuildText) || logChannel;
+        await ch.send(params.content || "");
+        return `تم إرسال الرسالة إلى ${ch.name}`;
+      }
+      case "rename_server": {
+        if (!params.name) return "ما حددت الاسم الجديد";
+        await guild.setName(params.name);
+        return `تم تغيير اسم السيرفر إلى ${params.name}`;
       }
       default:
         return "";
@@ -335,9 +415,6 @@ async function executeAction(guild, logChannel, action, params = {}) {
   }
 }
 
-/**
- * إرسال الصوت إلى Gemini لتحليله
- */
 async function processVoiceAudio(guild, logChannel, connection, wavBuffer) {
   try {
     const prompt = buildPrompt(guild);
@@ -359,14 +436,17 @@ async function processVoiceAudio(guild, logChannel, connection, wavBuffer) {
 
     const data = JSON.parse(response.text);
     const transcript = data.transcript || "";
-    const action = data.action || "none";
-    const params = data.params || {};
+    const actions = Array.isArray(data.actions) ? data.actions : [];
 
-    if (action !== "none") {
-      await sendLog(logChannel, `🤖 [AI] سمعت: ${transcript}\n⚙️ [الأمر]: ${action} | ${JSON.stringify(params)}`);
-      const replyText = await executeAction(guild, logChannel, action, params);
-      if (replyText) {
-        await speakInVoice(connection, replyText, logChannel);
+    if (actions.length > 0) {
+      await sendLog(logChannel, `🤖 [AI] سمعت: ${transcript}\n⚙️ [الأوامر]: ${JSON.stringify(actions)}`);
+      const replies = [];
+      for (const item of actions) {
+        const res = await executeAction(guild, logChannel, item.action, item.params || {});
+        if (res) replies.push(res);
+      }
+      if (replies.length > 0) {
+        await speakInVoice(connection, replies.join("، و"), logChannel);
       }
     } else if (transcript.trim()) {
       await sendLog(logChannel, `💬 [كلام عادي]: ${transcript}`);
@@ -378,9 +458,6 @@ async function processVoiceAudio(guild, logChannel, connection, wavBuffer) {
   }
 }
 
-/**
- * الاستماع المباشر لصوت الأدمن داخل الروم
- */
 function startListening(connection, guild, logChannel) {
   const receiver = connection.receiver;
 
@@ -390,7 +467,7 @@ function startListening(connection, guild, logChannel) {
     const opusStream = receiver.subscribe(userId, {
       end: {
         behavior: EndBehaviorType.AfterSilence,
-        duration: 1300,
+        duration: 1400,
       },
     });
 
@@ -402,16 +479,12 @@ function startListening(connection, guild, logChannel) {
 
     const chunks = [];
     opusStream.pipe(decoder);
-
-    decoder.on("data", (chunk) => {
-      chunks.push(chunk);
-    });
+    decoder.on("data", (chunk) => chunks.push(chunk));
 
     decoder.on("end", async () => {
       if (isSpeaking || isProcessing) return;
       const pcmBuffer = Buffer.concat(chunks);
-      // تجاهل الأصوات القصيرة أقل من ~0.8 ثانية
-      if (pcmBuffer.length < 48000 * 2 * 2 * 0.8) return;
+      if (pcmBuffer.length < 48000 * 2 * 2 * 0.7) return;
 
       isProcessing = true;
       await sendLog(logChannel, `🎙️ [استماع] تم التقاط صوت (${pcmBuffer.length} بايت)، جاري التحليل...`);
@@ -459,10 +532,10 @@ client.on("messageCreate", async (message) => {
       });
 
       await entersState(currentConnection, VoiceConnectionStatus.Ready, 20000);
-      await sendLog(message.channel, `🎧 دخلت روم ${voiceChannel.name} وبدأت الاستماع المباشر (مع دعم DAVE)!`);
+      await sendLog(message.channel, `🎧 دخلت روم ${voiceChannel.name} وبدأت الاستماع الدقيق لجميع الأوامر!`);
 
       startListening(currentConnection, message.guild, message.channel);
-      await speakInVoice(currentConnection, "هلا بيك، أني جاهز وأسمع أوامرك مباشرة", message.channel);
+      await speakInVoice(currentConnection, "هلا بيك، أني جاهز وأسمع جميع أوامرك بدقة", message.channel);
     } catch (err) {
       await sendLog(message.channel, `❌ [Voice Error]: ${err.message}`);
     }
