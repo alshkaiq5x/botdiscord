@@ -1,0 +1,5 @@
+discord.py[voice]
+discord-ext-voice-recv
+google-genai
+edge-tts
+PyNaCl
