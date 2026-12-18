@@ -1,15 +1,11 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFile } = require("child_process");
-const { promisify } = require("util");
-const execFileAsync = promisify(execFile);
 
 const {
   Client,
   GatewayIntentBits,
   ChannelType,
-  PermissionsBitField,
 } = require("discord.js");
 const {
   joinVoiceChannel,
@@ -22,6 +18,7 @@ const {
   StreamType,
 } = require("@discordjs/voice");
 const prism = require("prism-media");
+const sodium = require("libsodium-wrappers");
 const { GoogleGenAI } = require("@google/genai");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 
@@ -66,7 +63,7 @@ async function sendLog(channel, text) {
 }
 
 /**
- * تحويل النص إلى صوت عربي وتشغيله داخل الروم الصوتي
+ * تحويل النص إلى صوت عربي وتشغيله داخل الروم الصوتي عبر FFmpeg PCM خام
  */
 async function speakInVoice(connection, text, logChannel) {
   if (!connection || !text) return;
@@ -88,24 +85,48 @@ async function speakInVoice(connection, text, logChannel) {
 
     const stats = fs.statSync(tmpFile);
     await sendLog(logChannel, `🔊 [TTS] الحجم: ${stats.size} بايت | النص: ${text}`);
+    if (stats.size === 0) {
+      await sendLog(logChannel, "⚠️ [TTS] الملف الصوتي فارغ!");
+      return;
+    }
 
     if (!currentPlayer) {
       currentPlayer = createAudioPlayer();
       connection.subscribe(currentPlayer);
     }
 
-    const resource = createAudioResource(tmpFile, { inputType: StreamType.Arbitrary });
+    // تحويل MP3 إلى PCM 48kHz Stereo خام عبر FFmpeg
+    const ffmpegTranscoder = new prism.FFmpeg({
+      args: [
+        "-i", tmpFile,
+        "-analyzeduration", "0",
+        "-loglevel", "0",
+        "-f", "s16le",
+        "-ar", "48000",
+        "-ac", "2",
+      ],
+    });
+
+    const resource = createAudioResource(ffmpegTranscoder, {
+      inputType: StreamType.Raw,
+      inlineVolume: true,
+    });
+    resource.volume.setVolume(1.5);
+
     currentPlayer.play(resource);
 
     await new Promise((resolve) => {
-      const onIdle = () => {
+      const cleanup = () => {
         currentPlayer.removeListener(AudioPlayerStatus.Idle, onIdle);
         currentPlayer.removeListener("error", onError);
+      };
+      const onIdle = () => {
+        cleanup();
         resolve();
       };
       const onError = (err) => {
-        console.error("❌ [AudioPlayer Error]:", err);
-        currentPlayer.removeListener(AudioPlayerStatus.Idle, onIdle);
+        sendLog(logChannel, `❌ [AudioPlayer Error]: ${err.message}`);
+        cleanup();
         resolve();
       };
       currentPlayer.once(AudioPlayerStatus.Idle, onIdle);
@@ -122,7 +143,7 @@ async function speakInVoice(connection, text, logChannel) {
 }
 
 /**
- * تحويل PCM إلى WAV باستخدام ffmpeg
+ * إضافة ترويسة WAV لبيانات PCM الخام
  */
 function pcmToWavBuffer(pcmBuffer) {
   const sampleRate = 48000;
@@ -404,7 +425,8 @@ function startListening(connection, guild, logChannel) {
   });
 }
 
-client.once("ready", () => {
+client.once("ready", async () => {
+  await sodium.ready;
   console.log(`✅ البوت شغال على Railway باسم: ${client.user.tag}`);
 });
 
@@ -424,6 +446,7 @@ client.on("messageCreate", async (message) => {
     try {
       if (currentConnection) {
         currentConnection.destroy();
+        currentPlayer = null;
       }
 
       currentConnection = joinVoiceChannel({
@@ -432,6 +455,7 @@ client.on("messageCreate", async (message) => {
         adapterCreator: message.guild.voiceAdapterCreator,
         selfDeaf: false,
         selfMute: false,
+        daveEncryption: true,
       });
 
       await entersState(currentConnection, VoiceConnectionStatus.Ready, 20000);
